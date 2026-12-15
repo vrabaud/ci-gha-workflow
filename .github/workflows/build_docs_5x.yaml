@@ -29,6 +29,7 @@ jobs:
         id: refs
         env:
           OPENCV_PR: ${{ github.event_name == 'pull_request' && github.event.repository.name == 'opencv' }}
+          OPENCV_PUSH: ${{ github.event_name == 'push' && github.event.repository.name == 'opencv' }}
           PR_OWNER: ${{ github.event.pull_request.head.repo.owner.login }}
           PR_BRANCH: ${{ github.head_ref }}
           GIT_TERMINAL_PROMPT: '0'
@@ -37,7 +38,7 @@ jobs:
           resolve() {
             git ls-remote --exit-code "https://github.com/$1" "refs/heads/$2" | cut -f1
           }
-          if [[ "$OPENCV_PR" == true ]]; then
+          if [[ "$OPENCV_PR" == true || "$OPENCV_PUSH" == true ]]; then
             opencv_rev=$GITHUB_SHA
           else
             opencv_rev=$(resolve opencv/opencv 5.x)
@@ -101,12 +102,19 @@ jobs:
           echo "value=docs-5x-$RUNNER_OS-$RUNNER_ARCH-$COMPONENT-$CI_HASH-$key" >> "$GITHUB_OUTPUT"
           case "$COMPONENT" in
             sphinx)
+              # Hash `docs_sphinx/` into the incremental cache prefix so any
+              # change to Sphinx config, helpers, templates, or CSS starts a
+              # clean incremental cache lineage.
+              sphinx_code_hash=$(git -C "$HOME/opencv" ls-tree -r HEAD -- docs_sphinx | sha256sum | cut -c1-16)
+              sphinx_inc_prefix="docs-5x-sphinx-inc-v1-$RUNNER_OS-$RUNNER_ARCH-$CI_HASH-$sphinx_code_hash-"
               {
                 echo "cache_path<<EOF"
                 echo "/home/ci/build/docs_sphinx/html"
                 echo "/home/ci/build/log.txt"
                 echo "EOF"
                 echo "artifact_path=/home/ci/build/docs_sphinx/html"
+                echo "sphinx_inc_prefix=$sphinx_inc_prefix"
+                echo "sphinx_inc_key=${sphinx_inc_prefix}${key}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
               } >> "$GITHUB_OUTPUT"
               ;;
             js)
@@ -132,6 +140,47 @@ jobs:
         with:
           path: ${{ steps.key.outputs.cache_path }}
           key: ${{ steps.key.outputs.value }}
+      # Standard Sphinx incremental CI setup: restore tracked file mtimes from
+      # git commit timestamps so unchanged tutorials/headers stay older than the
+      # restored `.doctrees` / `html` cache, then touch PR-modified files so
+      # re-runs of older PR commits are always rebuilt.
+      - name: Restore source mtimes (opencv)
+        if: matrix.component == 'sphinx' && steps.cache.outputs.cache-hit != 'true' && !inputs.cold
+        uses: chetan/git-restore-mtime-action@6365eabac94ee2b7a747f96998927a6a6e1994c4 # v2
+        with:
+          working-directory: /home/ci/opencv
+          args: --commit-time --merge --first-parent
+      - name: Restore source mtimes (opencv_contrib)
+        if: matrix.component == 'sphinx' && steps.cache.outputs.cache-hit != 'true' && !inputs.cold
+        uses: chetan/git-restore-mtime-action@6365eabac94ee2b7a747f96998927a6a6e1994c4 # v2
+        with:
+          working-directory: /home/ci/opencv_contrib
+          args: --commit-time --merge --first-parent
+      - name: Touch PR-modified source files
+        if: matrix.component == 'sphinx' && steps.cache.outputs.cache-hit != 'true' && !inputs.cold && github.event_name == 'pull_request'
+        run: |
+          for repo in opencv opencv_contrib; do
+            if git -C "$HOME/$repo" rev-parse --verify -q HEAD^2 >/dev/null; then
+              (
+                cd "$HOME/$repo"
+                git diff --name-only --no-renames --diff-filter=ACMR -z HEAD^1 HEAD | xargs -0 -r touch --
+              )
+            fi
+          done
+      - name: Restore incremental Sphinx cache
+        if: matrix.component == 'sphinx' && steps.cache.outputs.cache-hit != 'true' && !inputs.cold
+        id: sphinx_inc_cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /home/ci/build/docs_sphinx/.doctrees
+            /home/ci/build/docs_sphinx/docs_sphinx_input
+            /home/ci/build/docs_sphinx/html
+            /home/ci/build/doc/doxygen/xml_for_sphinx
+          key: ${{ steps.key.outputs.sphinx_inc_key }}
+          restore-keys: |
+            ${{ steps.key.outputs.sphinx_inc_prefix }}
       - name: Configure Sphinx
         if: matrix.component == 'sphinx' && steps.cache.outputs.cache-hit != 'true'
         run: bash scripts/docs-5x.sh sphinx-configure
@@ -152,11 +201,22 @@ jobs:
         if: matrix.component == 'sphinx' && !inputs.publish
         run: python3 scripts/warnings-handling.py "$HOME/build/log.txt"
       - name: Save build output
-        if: steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'pull_request' || inputs.publish)
+        if: steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish)
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.key.outputs.cache_path }}
           key: ${{ steps.key.outputs.value }}
+      - name: Save incremental Sphinx cache
+        if: matrix.component == 'sphinx' && steps.cache.outputs.cache-hit != 'true' && steps.sphinx_inc_cache.outputs.cache-hit != 'true' && (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish)
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /home/ci/build/docs_sphinx/.doctrees
+            /home/ci/build/docs_sphinx/docs_sphinx_input
+            /home/ci/build/docs_sphinx/html
+            /home/ci/build/doc/doxygen/xml_for_sphinx
+          key: ${{ steps.key.outputs.sphinx_inc_key }}
       - name: Upload component
         if: inputs.publish
         uses: actions/upload-artifact@v7

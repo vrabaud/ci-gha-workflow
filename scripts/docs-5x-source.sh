@@ -3,15 +3,21 @@ set -euo pipefail
 
 checkout() {
   local repo=$1 revision=$2 fork_revision=$3
-  local -a depth=(--depth=1)
-  if [[ -n "$fork_revision" ]]; then
-    depth=()
+  local -a fetch_args=()
+  if [[ "$COMPONENT" == sphinx ]]; then
+    # Treeless partial clone gives `git-restore-mtime` full commit/tree
+    # history without downloading historical file blobs.
+    fetch_args=(--no-tags --filter=blob:none)
+  elif [[ -z "$fork_revision" ]]; then
+    fetch_args=(--depth=1)
   fi
   mkdir -p "$HOME/$repo"
   (
     cd "$HOME/$repo"
     git init -q
-    git fetch "${depth[@]}" "https://github.com/opencv/$repo" "$revision"
+    # Named remote is required for promisor lazy blob fetches under --filter=blob:none.
+    git remote add origin "https://github.com/opencv/$repo"
+    git fetch "${fetch_args[@]}" origin "$revision"
     git checkout --detach FETCH_HEAD
     if [[ -n "$fork_revision" ]]; then
       git fetch --no-tags "https://github.com/$PR_OWNER/$repo" "$fork_revision"
